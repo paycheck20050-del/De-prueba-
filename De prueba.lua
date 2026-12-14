@@ -3492,7 +3492,7 @@ end
 local ScriptInfo = {
     Name = "NIGHTFALL HUB",
     Version = "0.1",
-    Discord = "https://discord.gg/AbpBr6Sc",
+    Discord = "https://discord.gg/K2hsS2SV",
 
     -- Bug fixes (en ingles). Se agregan SOLO cuando un bug ya esta arreglado.
     -- Ejemplo: "Fixed the camera drifting away from the character"
@@ -3523,28 +3523,141 @@ do
 
     local DiscordBox = HomeTab:AddRightGroupbox("Discord", "message-circle")
 ]==])
-print("Parte 11 de 17 guardada")
--- NIGHTFALL HUB v0.1: parte 12 de 17 (pegar y ejecutar en orden)
+print("Parte 11 de 17 guardada")-- NIGHTFALL HUB v0.1: parte 12 de 17 (pegar y ejecutar en orden)
 appendfile("NightfallHub.lua", [==[
 
-    DiscordBox:AddLabel(
-        "Unete a nuestro Discord para noticias, eventos y soporte.",
-        true
-    )
-    DiscordBox:AddLabel(ScriptInfo.Discord, true)
+    -- Tarjeta de Discord: banner, nombre, miembros, online y botones.
+    -- Los datos salen de la API publica de invitaciones de Discord.
+    local function addDiscordCard(box, link)
+        local code = string.match(link, "discord%.gg/(%w+)")
+            or string.match(link, "discord%.com/invite/(%w+)")
 
-    DiscordBox:AddButton({
-        Text = "Copiar invitacion",
+        local HttpService = game:GetService("HttpService")
+        local data = nil
 
-        Func = function()
-            if setclipboard then
-                pcall(setclipboard, ScriptInfo.Discord)
-                NotifyFn("Invitacion de Discord copiada.")
-            else
-                NotifyFn("Tu executor no puede copiar. Copia el link a mano.")
+        if code then
+            pcall(function()
+                data = HttpService:JSONDecode(game:HttpGet(
+                    "https://discord.com/api/v10/invites/" .. code
+                        .. "?with_counts=true"
+                ))
+            end)
+        end
+
+        local guild = data and data.guild or {}
+
+        -- banner (o splash) del servidor -> asset de Roblox
+        local bannerAsset = nil
+
+        pcall(function()
+            if not (guild.id and (guild.banner or guild.splash)) then
+                return
             end
-        end,
-    })
+
+            if not (writefile and getcustomasset) then
+                return
+            end
+
+            local url
+
+            if guild.banner then
+                url = "https://cdn.discordapp.com/banners/" .. guild.id
+                    .. "/" .. guild.banner .. ".png?size=600"
+            else
+                url = "https://cdn.discordapp.com/splashes/" .. guild.id
+                    .. "/" .. guild.splash .. ".png?size=600"
+            end
+
+            if makefolder and isfolder and not isfolder("NightfallHub") then
+                makefolder("NightfallHub")
+            end
+
+            local path = "NightfallHub/discord_" .. code .. ".png"
+
+            writefile(path, game:HttpGet(url))
+            bannerAsset = getcustomasset(path)
+        end)
+
+        if bannerAsset then
+            pcall(function()
+                box:AddImage("DiscordBanner", {
+                    Image = bannerAsset,
+                    Height = 100,
+                })
+            end)
+        end
+
+        box:AddLabel(guild.name or "Discord", true)
+
+        if data then
+            box:AddLabel(
+                "Member Count: " .. tostring(data.approximate_member_count or "?"),
+                true
+            )
+            box:AddLabel(
+                "Online Count: " .. tostring(data.approximate_presence_count or "?"),
+                true
+            )
+        else
+            box:AddLabel(link, true)
+        end
+
+        box:AddButton({
+            Text = "Copy Discord Invite",
+
+            Func = function()
+                if setclipboard then
+                    pcall(setclipboard, link)
+                    NotifyFn("Invitacion de Discord copiada.")
+                else
+                    NotifyFn("Tu executor no puede copiar. Copia el link a mano.")
+                end
+            end,
+        })
+
+        box:AddButton({
+            Text = "Join Discord Server",
+
+            Func = function()
+                -- abre la invitacion en Discord de ESCRITORIO (si esta abierto)
+                local ok = pcall(function()
+                    local req = (syn and syn.request)
+                        or (http and http.request)
+                        or http_request
+                        or request
+
+                    assert(req and code)
+
+                    local response = req({
+                        Url = "http://127.0.0.1:6463/rpc?v=1",
+                        Method = "POST",
+                        Headers = {
+                            ["Content-Type"] = "application/json",
+                            Origin = "https://discord.com",
+                        },
+                        Body = HttpService:JSONEncode({
+                            cmd = "INVITE_BROWSER",
+                            args = {code = code},
+                            nonce = HttpService:GenerateGUID(false),
+                        }),
+                    })
+
+                    assert(response and response.StatusCode == 200)
+                end)
+
+                -- en celular no funciona: se copia el link
+                if not ok then
+                    if setclipboard then
+                        pcall(setclipboard, link)
+                    end
+
+                    NotifyFn("No se pudo abrir Discord. Invitacion copiada: pegala en tu navegador.")
+                end
+            end,
+        })
+    end
+
+    addDiscordCard(DiscordBox, ScriptInfo.Discord)
 end
 
 --==================================================
@@ -3845,8 +3958,7 @@ end
 local RayParams = RaycastParams.new()
 RayParams.FilterType = Enum.RaycastFilterType.Exclude
 ]==])
-print("Parte 12 de 17 guardada")
--- NIGHTFALL HUB v0.1: parte 13 de 17 (pegar y ejecutar en orden)
+print("Parte 12 de 17 guardada")-- NIGHTFALL HUB v0.1: parte 13 de 17 (pegar y ejecutar en orden)
 appendfile("NightfallHub.lua", [==[
 
 -- arma la lista de cosas que los rayos deben ignorar (sin nils)
