@@ -1,5 +1,5 @@
 --==================================================
--- NIGHTFALL HUB: OPTIMIZACION v3 (script de prueba, interfaz Obsidian)
+-- NIGHTFALL HUB: OPTIMIZACION v3.1 (menos lag) (script de prueba, interfaz Obsidian)
 -- Tres modulos INDEPENDIENTES: Optimizacion general, Hitbox, Sixer
 --==================================================
 
@@ -28,8 +28,8 @@ local OptSettings = {
     HitboxColor = Color3.fromRGB(255, 40, 40),
     HitboxThickness = 0.06,
 
-    -- tiempo maximo por frame para trabajos grandes (segundos). 0.004 = 4 ms
-    FrameBudget = 0.004,
+    -- tiempo maximo por frame para trabajos grandes (segundos). 0.0015 = 1.5 ms
+    FrameBudget = 0.0015,
 }
 
 local Features = {
@@ -62,6 +62,28 @@ local KeepMaterials = {
 -- MODULO BASE (cada funcion tiene su propio estado, asi no se pisan)
 --==================================================
 
+-- cambia una propiedad guardando el valor original (funcion fija: no crea
+-- una funcion nueva por cada propiedad que se cambia)
+local function trySet(M, inst, prop, value)
+    if inst[prop] == value then
+        return
+    end
+
+    local saved = M.Originals[inst]
+
+    if not saved then
+        saved = {}
+        M.Originals[inst] = saved
+    end
+
+    if saved[prop] == nil then
+        saved[prop] = inst[prop]
+    end
+
+    inst[prop] = value
+end
+--
+
 local function newModule()
     local M = {
         Running = false,
@@ -74,24 +96,7 @@ local function newModule()
 
     -- cambia una propiedad guardando el valor original (solo si de verdad cambia)
     function M.set(inst, prop, value)
-        pcall(function()
-            if inst[prop] == value then
-                return
-            end
-
-            local saved = M.Originals[inst]
-
-            if not saved then
-                saved = {}
-                M.Originals[inst] = saved
-            end
-
-            if saved[prop] == nil then
-                saved[prop] = inst[prop]
-            end
-
-            inst[prop] = value
-        end)
+        pcall(trySet, M, inst, prop, value)
     end
 
     -- escucha el cambio de una propiedad (una sola vez por objeto y propiedad)
@@ -207,6 +212,7 @@ local NotifyFn = function() end
 -- personajes: no se les tocan texturas ni materiales
 -- (el resultado por modelo se guarda para no repetir la busqueda en cada parte)
 local CharCache = setmetatable({}, {__mode = "k"})
+local NotCharCache = setmetatable({}, {__mode = "k"})  -- modelo -> hasta cuando vale el "no"
 
 local function inCharacter(inst)
     local folder = Workspace:FindFirstChild("Players")
@@ -221,19 +227,27 @@ local function inCharacter(inst)
         return false
     end
 
-    local cached = CharCache[model]
-
-    if cached == nil then
-        cached = (Players:GetPlayerFromCharacter(model)
-            or model:FindFirstChildOfClass("Humanoid")) ~= nil
-
-        -- solo se guarda el "si": un modelo sin Humanoid todavia puede recibirlo
-        if cached then
-            CharCache[model] = true
-        end
+    if CharCache[model] then
+        return true
     end
 
-    return cached == true
+    -- un modelo del mapa no se vuelve a revisar durante 5 s
+    local expires = NotCharCache[model]
+
+    if expires and os.clock() < expires then
+        return false
+    end
+
+    if Players:GetPlayerFromCharacter(model)
+        or model:FindFirstChildOfClass("Humanoid") then
+        CharCache[model] = true
+
+        return true
+    end
+
+    NotCharCache[model] = os.clock() + 5
+
+    return false
 end
 --
 
@@ -306,19 +320,46 @@ end
 -- recorre una lista grande en trozos, sin congelar el juego
 local function scanChunked(module, token, roots, callback)
     task.spawn(function()
+        local stack = {}
+        local top = 0
+
         for _, root in ipairs(roots) do
-            local list = root:GetDescendants()
+            local children = root:GetChildren()
 
-            for i, inst in ipairs(list) do
-                if not module.Running or module.Token ~= token then
-                    return
-                end
+            for i = #children, 1, -1 do
+                top += 1
+                stack[top] = children[i]
+            end
+        end
 
+        local count = 0
+        local deadline = os.clock() + OptSettings.FrameBudget
+
+        while top > 0 do
+            if not module.Running or module.Token ~= token then
+                return
+            end
+
+            local inst = stack[top]
+            stack[top] = nil
+            top -= 1
+
+            if inst.Parent then
                 pcall(callback, inst)
 
-                if i % 1500 == 0 then
-                    RunService.Heartbeat:Wait()
+                local children = inst:GetChildren()
+
+                for i = #children, 1, -1 do
+                    top += 1
+                    stack[top] = children[i]
                 end
+            end
+
+            count += 1
+
+            if count % 32 == 0 and os.clock() > deadline then
+                RunService.Heartbeat:Wait()
+                deadline = os.clock() + OptSettings.FrameBudget
             end
         end
     end)
@@ -333,12 +374,26 @@ H.Tracked = {}   -- parte -> modo aplicado
 H.Boxes = {}
 H.Decals = {}
 
+local HitboxNames = {}  -- nombre -> true/false
+
+local function nameIsHitbox(name)
+    local cached = HitboxNames[name]
+
+    if cached == nil then
+        cached = string.find(string.lower(name), "hitbox", 1, true) ~= nil
+        HitboxNames[name] = cached
+    end
+
+    return cached
+end
+--
+
 local function isHitbox(inst)
     if inst.Name == "HumanoidRootPart" then
         return false
     end
 
-    if string.find(string.lower(inst.Name), "hitbox", 1, true) then
+    if nameIsHitbox(inst.Name) then
         return true
     end
 
@@ -350,7 +405,7 @@ local function isHitbox(inst)
             break
         end
 
-        if string.find(string.lower(parent.Name), "hitbox", 1, true) then
+        if nameIsHitbox(parent.Name) then
             return true
         end
 
@@ -630,11 +685,15 @@ G.Queue = {}
 G.QueueHead = 1
 G.QueueTail = 0
 G.Saved = {}
+G.Gen = 0                                  -- sube cada vez que se reconstruye
+G.Done = setmetatable({}, {__mode = "k"})  -- objeto -> generacion ya optimizada
 
 local function applyGeneral(inst)
-    if not inst.Parent then
+    if not inst.Parent or G.Done[inst] == G.Gen then
         return
     end
+
+    G.Done[inst] = G.Gen
 
     local class = inst.ClassName
 
@@ -693,6 +752,24 @@ end
 --
 
 local function enqueue(inst)
+    local class = inst.ClassName
+
+    if not (class == "ParticleEmitter" or EffectClasses[class]
+        or PostClasses[class] or LightClasses[class]
+        or class == "Decal" or class == "Texture" or class == "Atmosphere") then
+        -- cualquier otra cosa solo importa si es una parte, y las partes
+        -- de los personajes no se tocan
+        if not inst:IsA("BasePart") then
+            return
+        end
+
+        local folder = Workspace:FindFirstChild("Players")
+
+        if folder and inst:IsDescendantOf(folder) then
+            return
+        end
+    end
+
     G.QueueTail += 1
     G.Queue[G.QueueTail] = inst
 end
@@ -735,7 +812,9 @@ end
 --
 
 local function applyGlobals()
-    G.Saved = {Lighting = {}, Terrain = {}}
+    local keepQuality = G.Saved and G.Saved.Quality
+
+    G.Saved = {Lighting = {}, Terrain = {}, Quality = keepQuality}
 
     if OptSettings.Shadows then
         saveSet(G.Saved.Lighting, Lighting, "GlobalShadows", false)
@@ -754,14 +833,24 @@ local function applyGlobals()
 
     if OptSettings.Quality then
         pcall(function()
-            G.Saved.Quality = settings().Rendering.QualityLevel
-            settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+            local rendering = settings().Rendering
+
+            if G.Saved.Quality == nil then
+                G.Saved.Quality = rendering.QualityLevel
+            end
+
+            -- cambiar la calidad reconstruye el render: solo si hace falta
+            if rendering.QualityLevel ~= Enum.QualityLevel.Level01 then
+                rendering.QualityLevel = Enum.QualityLevel.Level01
+            end
         end)
     end
 end
 --
 
-local function restoreGlobals()
+-- keepQuality: al reconstruir con la calidad minima activa no se vuelve a
+-- la calidad original (eso causaba dos cambios de render seguidos)
+local function restoreGlobals(keepQuality)
     for prop, value in pairs(G.Saved.Lighting or {}) do
         pcall(function() Lighting[prop] = value end)
     end
@@ -772,6 +861,12 @@ local function restoreGlobals()
         for prop, value in pairs(G.Saved.Terrain or {}) do
             pcall(function() terrain[prop] = value end)
         end
+    end
+
+    if keepQuality then
+        G.Saved = {Quality = G.Saved.Quality}
+
+        return
     end
 
     if G.Saved.Quality then
@@ -787,6 +882,7 @@ end
 local function startGeneral()
     G.Running = true
     G.Token += 1
+    G.Gen += 1
     G.Stats = {Effects = 0, Textures = 0, Parts = 0}
     G.Queue = {}
     G.QueueHead = 1
@@ -797,13 +893,8 @@ local function startGeneral()
     G.Connections[#G.Connections + 1] = Workspace.DescendantAdded:Connect(enqueue)
     G.Connections[#G.Connections + 1] = Lighting.DescendantAdded:Connect(enqueue)
 
-    for _, inst in ipairs(Lighting:GetDescendants()) do
-        enqueue(inst)
-    end
-
-    for _, inst in ipairs(Workspace:GetDescendants()) do
-        enqueue(inst)
-    end
+    -- recorrido inicial por presupuesto (antes: una lista de todo el mapa)
+    scanChunked(G, G.Token, {Lighting, Workspace}, applyGeneral)
 
     startWorker(G.Token)
 end
@@ -815,7 +906,7 @@ local function rebuildGeneral()
     G.Token += 1
 
     G.disconnect()
-    restoreGlobals()
+    restoreGlobals(Features.General and OptSettings.Quality)
 
     G.restore(function()
         if Features.General then
@@ -831,7 +922,7 @@ local function requestRebuildGeneral()
     PendingId += 1
     local id = PendingId
 
-    task.delay(0.2, function()
+    task.delay(0.6, function()
         if id == PendingId then
             rebuildGeneral()
         end
@@ -902,7 +993,8 @@ local function applyV2(inst)
         end
     elseif inst:IsA("BasePart") and class ~= "Terrain" then
         -- invisibles, hitbox (se quedan rojas) y personajes no se tocan
-        if inst.Transparency >= 1 or isHitbox(inst) or inCharacter(inst) then
+        if V2.Tracked[inst] or inst.Transparency >= 1
+            or isHitbox(inst) or inCharacter(inst) then
             return
         end
 
@@ -960,13 +1052,20 @@ local function restoreTerrain()
 end
 --
 
--- cola con presupuesto por frame (no congela el juego al activar)
+-- cola con presupuesto por frame; el recorrido inicial tambien va por
+-- presupuesto (antes se armaba una lista de todo el mapa de golpe)
+local V2Interesting = {Decal = true, Texture = true, SurfaceAppearance = true}
+
 local function runQueue(module, handler, roots)
     module.Queue = {}
     module.QueueHead = 1
     module.QueueTail = 0
 
     local function enqueue(inst)
+        if not (V2Interesting[inst.ClassName] or inst:IsA("BasePart")) then
+            return
+        end
+
         module.QueueTail += 1
         module.Queue[module.QueueTail] = inst
     end
@@ -976,11 +1075,7 @@ local function runQueue(module, handler, roots)
             root.DescendantAdded:Connect(enqueue)
     end
 
-    for _, root in ipairs(roots) do
-        for _, inst in ipairs(root:GetDescendants()) do
-            enqueue(inst)
-        end
-    end
+    scanChunked(module, module.Token, roots, handler)
 
     local token = module.Token
 
@@ -1039,7 +1134,7 @@ end
 --
 
 -- cambia el color en vivo (selector de color), en trozos
-local function recolorV2()
+local function doRecolorV2()
     if not V2.Running then
         return
     end
@@ -1072,6 +1167,22 @@ local function recolorV2()
                 RunService.Heartbeat:Wait()
                 deadline = os.clock() + OptSettings.FrameBudget
             end
+        end
+    end)
+end
+--
+
+local RecolorTicket = 0
+
+-- el selector de color avisa muchas veces por segundo mientras lo arrastras:
+-- se espera a que lo sueltes antes de recolorear todo el mapa
+local function recolorV2()
+    RecolorTicket += 1
+    local ticket = RecolorTicket
+
+    task.delay(0.35, function()
+        if ticket == RecolorTicket and V2.Running then
+            doRecolorV2()
         end
     end)
 end
@@ -1424,6 +1535,19 @@ KillerBox:AddToggle("OptDebug", {
 })
 
 local StatusLabel = InfoBox:AddLabel("FPS: --", true)
+
+InfoBox:AddSlider("OptBudget", {
+    Text = "Presupuesto por frame (ms)",
+    Tooltip = "Menos = menos lag pero tarda mas en optimizar un mapa nuevo.",
+    Default = OptSettings.FrameBudget * 1000,
+    Min = 0.5,
+    Max = 4,
+    Rounding = 1,
+
+    Callback = function(Value)
+        OptSettings.FrameBudget = Value / 1000
+    end,
+})
 
 local frames = 0
 local elapsed = 0
