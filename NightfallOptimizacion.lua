@@ -1,6 +1,6 @@
 --==================================================
--- NIGHTFALL HUB: OPTIMIZACION v2 (script de prueba, interfaz Obsidian)
--- Anti-lag + Hitbox v1/v2 + efecto rojo de Sixer
+-- NIGHTFALL HUB: OPTIMIZACION v3 (script de prueba, interfaz Obsidian)
+-- Tres modulos INDEPENDIENTES: Optimizacion general, Hitbox, Sixer
 --==================================================
 
 local Players = game:GetService("Players")
@@ -28,11 +28,10 @@ local OptSettings = {
     HitboxColor = Color3.fromRGB(255, 40, 40),
     HitboxThickness = 0.06,
 
-    -- tiempo maximo por frame (segundos). 0.004 = 4 ms
+    -- tiempo maximo por frame para trabajos grandes (segundos). 0.004 = 4 ms
     FrameBudget = 0.004,
 }
 
--- que esta activo (cada cosa funciona por separado)
 local Features = {
     General = false,  -- optimizacion general
     Hitbox = 0,       -- 0 = normal, 1 = version 1, 2 = version 2
@@ -59,44 +58,151 @@ local KeepMaterials = {
     [Enum.Material.Water] = true,
 }
 
-local Running = false
-local Token = 0
-local RebuildId = 0
-local Originals = setmetatable({}, {__mode = "k"})
-local Watchers = {}
-local Connections = {}
-local HitboxBoxes = {}
-local HiddenGui = setmetatable({}, {__mode = "k"})
-local SavedGlobal = {}
-local Stats = {Effects = 0, Textures = 0, Parts = 0, Hitbox = 0}
+--==================================================
+-- MODULO BASE (cada funcion tiene su propio estado, asi no se pisan)
+--==================================================
 
-local Queue = {}
-local QueueHead = 1
-local QueueTail = 0
+local function newModule()
+    local M = {
+        Running = false,
+        Token = 0,
+        RestoreId = 0,
+        Originals = setmetatable({}, {__mode = "k"}),
+        Watchers = {},
+        Connections = {},
+    }
+
+    -- cambia una propiedad guardando el valor original (solo si de verdad cambia)
+    function M.set(inst, prop, value)
+        pcall(function()
+            if inst[prop] == value then
+                return
+            end
+
+            local saved = M.Originals[inst]
+
+            if not saved then
+                saved = {}
+                M.Originals[inst] = saved
+            end
+
+            if saved[prop] == nil then
+                saved[prop] = inst[prop]
+            end
+
+            inst[prop] = value
+        end)
+    end
+
+    -- escucha el cambio de una propiedad (una sola vez por objeto y propiedad)
+    function M.watch(inst, prop, callback)
+        local list = M.Watchers[inst]
+
+        if not list then
+            list = {}
+            M.Watchers[inst] = list
+
+            inst.Destroying:Connect(function()
+                local current = M.Watchers[inst]
+
+                if current then
+                    for _, connection in pairs(current) do
+                        connection:Disconnect()
+                    end
+
+                    M.Watchers[inst] = nil
+                end
+            end)
+        end
+
+        if not list[prop] then
+            list[prop] = inst:GetPropertyChangedSignal(prop):Connect(callback)
+        end
+    end
+
+    function M.disconnect()
+        for _, connection in ipairs(M.Connections) do
+            connection:Disconnect()
+        end
+
+        M.Connections = {}
+
+        for inst, list in pairs(M.Watchers) do
+            for _, connection in pairs(list) do
+                connection:Disconnect()
+            end
+
+            M.Watchers[inst] = nil
+        end
+    end
+
+    -- restaura un solo objeto
+    function M.restoreInst(inst)
+        local saved = M.Originals[inst]
+
+        if saved then
+            for prop, value in pairs(saved) do
+                pcall(function() inst[prop] = value end)
+            end
+
+            M.Originals[inst] = nil
+        end
+    end
+
+    -- cancela una restauracion en curso (al volver a arrancar)
+    function M.cancelRestore()
+        M.RestoreId += 1
+    end
+
+    -- restaura todo en trozos (sin tirones) y luego llama onDone
+    function M.restore(onDone)
+        M.RestoreId += 1
+        local id = M.RestoreId
+        local list = {}
+
+        for inst in pairs(M.Originals) do
+            list[#list + 1] = inst
+        end
+
+        task.spawn(function()
+            local deadline = os.clock() + OptSettings.FrameBudget
+
+            for _, inst in ipairs(list) do
+                if M.RestoreId ~= id then
+                    return
+                end
+
+                M.restoreInst(inst)
+
+                if os.clock() > deadline then
+                    RunService.Heartbeat:Wait()
+                    deadline = os.clock() + OptSettings.FrameBudget
+                end
+            end
+
+            if M.RestoreId == id and onDone then
+                onDone()
+            end
+        end)
+    end
+
+    return M
+end
+--
+
+local G = newModule()  -- optimizacion general
+local H = newModule()  -- hitbox
+local S = newModule()  -- Sixer
+
+G.Stats = {Effects = 0, Textures = 0, Parts = 0}
+H.Count = 0
+S.Count = 0
 
 local NotifyFn = function() end
 
 --==================================================
--- UTILIDADES
+-- UTILIDADES COMUNES
 --==================================================
-
-local function setProp(inst, prop, value)
-    pcall(function()
-        local saved = Originals[inst]
-
-        if not saved then
-            saved = {}
-            Originals[inst] = saved
-        end
-
-        if saved[prop] == nil then
-            saved[prop] = inst[prop]
-        end
-
-        inst[prop] = value
-    end)
-end
---
 
 -- personajes: no se les tocan texturas ni materiales
 local function inCharacter(inst)
@@ -114,42 +220,6 @@ local function inCharacter(inst)
     end
 
     return false
-end
---
-
--- conecta un cambio de propiedad (una sola vez por objeto y propiedad)
-local function watch(inst, prop, callback)
-    local list = Watchers[inst]
-
-    if not list then
-        list = {}
-        Watchers[inst] = list
-
-        inst.Destroying:Connect(function()
-            local current = Watchers[inst]
-
-            if current then
-                for _, connection in pairs(current) do
-                    connection:Disconnect()
-                end
-
-                Watchers[inst] = nil
-            end
-        end)
-    end
-
-    if not list[prop] then
-        list[prop] = inst:GetPropertyChangedSignal(prop):Connect(callback)
-    end
-end
---
-
-local function lockEnabled(inst)
-    watch(inst, "Enabled", function()
-        if Running and inst.Enabled then
-            inst.Enabled = false
-        end
-    end)
 end
 --
 
@@ -196,110 +266,254 @@ local function bigGui(inst)
 end
 --
 
---==================================================
--- EFECTOS
---==================================================
+local function lockEnabled(module, inst)
+    module.watch(inst, "Enabled", function()
+        if module.Running and inst.Enabled then
+            inst.Enabled = false
+        end
+    end)
+end
+--
 
-local function disableEffect(inst, class)
+local function disableEffect(module, inst, class)
     if class == "ParticleEmitter" then
-        setProp(inst, "Enabled", false)
-        setProp(inst, "Rate", 0)
+        module.set(inst, "Enabled", false)
+        module.set(inst, "Rate", 0)
         -- Lifetime 0: tambien mata las particulas lanzadas con :Emit()
-        setProp(inst, "Lifetime", NumberRange.new(0, 0))
+        module.set(inst, "Lifetime", NumberRange.new(0, 0))
     else
-        setProp(inst, "Enabled", false)
+        module.set(inst, "Enabled", false)
     end
 
-    lockEnabled(inst)
-    Stats.Effects += 1
+    lockEnabled(module, inst)
+end
+--
+
+-- recorre una lista grande en trozos, sin congelar el juego
+local function scanChunked(module, token, roots, callback)
+    task.spawn(function()
+        for _, root in ipairs(roots) do
+            local list = root:GetDescendants()
+
+            for i, inst in ipairs(list) do
+                if not module.Running or module.Token ~= token then
+                    return
+                end
+
+                pcall(callback, inst)
+
+                if i % 1500 == 0 then
+                    RunService.Heartbeat:Wait()
+                end
+            end
+        end
+    end)
 end
 --
 
 --==================================================
--- HITBOX (version 1 y version 2)
+-- HITBOX (modulo independiente, se aplica AL INSTANTE)
 --==================================================
+
+H.Tracked = {}   -- parte -> modo aplicado
+H.Boxes = {}
+H.Decals = {}
 
 local function isHitbox(inst)
-    return inst.Name ~= "HumanoidRootPart"
-        and string.find(string.lower(inst.Name), "hitbox", 1, true) ~= nil
-end
---
-
-local function hideDecals(inst)
-    for _, d in ipairs(inst:GetDescendants()) do
-        if d.ClassName == "Decal" or d.ClassName == "Texture" then
-            setProp(d, "Transparency", 1)
-        end
+    if inst.Name == "HumanoidRootPart" then
+        return false
     end
+
+    if string.find(string.lower(inst.Name), "hitbox", 1, true) then
+        return true
+    end
+
+    -- partes dentro de un modelo/carpeta llamado hitbox (hasta 3 niveles)
+    local parent = inst.Parent
+
+    for _ = 1, 3 do
+        if not parent or parent == Workspace then
+            break
+        end
+
+        if string.find(string.lower(parent.Name), "hitbox", 1, true) then
+            return true
+        end
+
+        parent = parent.Parent
+    end
+
+    return false
 end
 --
 
-local function handleHitbox(inst)
-    -- las hitbox invisibles no se tocan (solo las que el juego muestra)
-    if inst.Transparency >= 1 and not HitboxBoxes[inst] then
+local function revertHitbox(part)
+    local box = H.Boxes[part]
+
+    if box then
+        pcall(function() box:Destroy() end)
+        H.Boxes[part] = nil
+    end
+
+    for _, decal in ipairs(H.Decals[part] or {}) do
+        H.restoreInst(decal)
+    end
+
+    H.Decals[part] = nil
+    H.restoreInst(part)
+    H.Tracked[part] = nil
+end
+--
+
+local function handleHitbox(part)
+    local mode = Features.Hitbox
+
+    if mode == 0 or H.Tracked[part] == mode then
         return
     end
 
-    if Features.Hitbox == 1 then
-        -- version 1: se ve de baja calidad (plana, sin brillo, sin sombra, malla simple)
-        if inst.Material ~= Enum.Material.SmoothPlastic then
-            setProp(inst, "Material", Enum.Material.SmoothPlastic)
-        end
+    local isNew = H.Tracked[part] == nil
 
-        if inst.Reflectance > 0 then
-            setProp(inst, "Reflectance", 0)
-        end
-
-        if inst.CastShadow then
-            setProp(inst, "CastShadow", false)
-        end
-
-        if inst:IsA("MeshPart") then
-            setProp(inst, "RenderFidelity", Enum.RenderFidelity.Performance)
-        end
-
-        hideDecals(inst)
+    if not isNew then
+        revertHitbox(part)
     else
-        -- version 2: cuerpo transparente, solo se ven las lineas rojas
-        setProp(inst, "Transparency", 1)
-        hideDecals(inst)
+        part.Destroying:Connect(function()
+            H.Tracked[part] = nil
+            H.Boxes[part] = nil
+            H.Decals[part] = nil
+        end)
+    end
 
-        if not HitboxBoxes[inst] then
-            local box = Instance.new("SelectionBox")
-            box.Name = "NFHitboxLines"
-            box.Adornee = inst
-            box.Color3 = OptSettings.HitboxColor
-            box.LineThickness = OptSettings.HitboxThickness
-            box.SurfaceTransparency = 1
-            box.Transparency = 0
-            box.Parent = inst
+    H.Tracked[part] = mode
 
-            HitboxBoxes[inst] = box
+    local decals = {}
+
+    for _, d in ipairs(part:GetDescendants()) do
+        if (d.ClassName == "Decal" or d.ClassName == "Texture")
+            and d.Transparency < 1 then
+            decals[#decals + 1] = d
+            H.set(d, "Transparency", 1)
         end
+    end
 
-        -- si el juego intenta mostrarla otra vez, se vuelve a ocultar
-        watch(inst, "Transparency", function()
-            if Running and Features.Hitbox == 2 and inst.Transparency < 1 then
-                inst.Transparency = 1
+    H.Decals[part] = decals
+
+    if mode == 1 then
+        -- version 1: se ve de baja calidad
+        H.set(part, "Material", Enum.Material.SmoothPlastic)
+        H.set(part, "Reflectance", 0)
+        H.set(part, "CastShadow", false)
+
+        if part:IsA("MeshPart") then
+            H.set(part, "RenderFidelity", Enum.RenderFidelity.Performance)
+        end
+    else
+        -- version 2: el cuerpo se oculta solo en tu pantalla (Transparency del
+        -- juego queda intacta) y se dibujan las lineas rojas
+        H.set(part, "LocalTransparencyModifier", 1)
+
+        local box = Instance.new("SelectionBox")
+        box.Name = "NFHitboxLines"
+        box.Adornee = part
+        box.Color3 = OptSettings.HitboxColor
+        box.LineThickness = OptSettings.HitboxThickness
+        box.SurfaceTransparency = 1
+        box.Transparency = 0
+        box.Visible = part.Transparency < 1
+        box.Parent = part
+
+        H.Boxes[part] = box
+
+        -- las lineas solo se ven mientras el juego muestra la hitbox
+        H.watch(part, "Transparency", function()
+            local current = H.Boxes[part]
+
+            if current then
+                current.Visible = part.Transparency < 1
             end
         end)
     end
 
-    Stats.Hitbox += 1
+    if isNew then
+        H.Count += 1
+    end
 end
 --
 
-local function clearHitboxBoxes()
-    for inst, box in pairs(HitboxBoxes) do
-        pcall(function() box:Destroy() end)
-        HitboxBoxes[inst] = nil
+local function hitboxOnAdded(inst)
+    if inst:IsA("BasePart") and isHitbox(inst) then
+        handleHitbox(inst)
+    end
+end
+--
+
+local function startHitbox()
+    H.Running = true
+    H.Token += 1
+    H.cancelRestore()
+
+    -- conexion directa, sin cola: se ejecuta en el momento en que aparece la parte
+    H.Connections[#H.Connections + 1] =
+        Workspace.DescendantAdded:Connect(hitboxOnAdded)
+
+    scanChunked(H, H.Token, {Workspace}, hitboxOnAdded)
+end
+--
+
+local function stopHitbox()
+    H.Running = false
+    H.Token += 1
+    H.disconnect()
+
+    local list = {}
+
+    for part in pairs(H.Tracked) do
+        list[#list + 1] = part
+    end
+
+    for _, part in ipairs(list) do
+        revertHitbox(part)
+    end
+
+    H.Count = 0
+    H.restore()
+end
+--
+
+local function setHitboxMode(mode)
+    Features.Hitbox = mode
+
+    if mode == 0 then
+        stopHitbox()
+    elseif not H.Running then
+        startHitbox()
+    else
+        -- solo cambia de version las hitbox que ya conoce (sin tocar el mapa)
+        local list = {}
+
+        for part in pairs(H.Tracked) do
+            list[#list + 1] = part
+        end
+
+        for _, part in ipairs(list) do
+            handleHitbox(part)
+        end
     end
 end
 --
 
 --==================================================
--- SIXER (efecto rojo en pantalla)
+-- SIXER (modulo independiente)
 --==================================================
+
+S.Hidden = setmetatable({}, {__mode = "k"})
+
+local SixerClasses = {
+    ParticleEmitter = true, Trail = true, Beam = true, Fire = true,
+    Smoke = true, Sparkles = true, PointLight = true, SpotLight = true,
+    SurfaceLight = true, ColorCorrectionEffect = true,
+    Frame = true, ImageLabel = true,
+}
 
 local function checkRedGui(inst)
     local isFrame = inst.ClassName == "Frame"
@@ -307,23 +521,30 @@ local function checkRedGui(inst)
     local tprop = isFrame and "BackgroundTransparency" or "ImageTransparency"
 
     if isRed(color) and bigGui(inst) then
-        HiddenGui[inst] = tprop
-        setProp(inst, tprop, 1)
+        S.Hidden[inst] = tprop
+        S.set(inst, tprop, 1)
+        S.Count += 1
     end
 end
 --
 
-local function sixerInstance(inst, class)
+local function sixerOnAdded(inst)
+    local class = inst.ClassName
+
+    if not SixerClasses[class] then
+        return
+    end
+
     if class == "ColorCorrectionEffect" then
         local white = Color3.new(1, 1, 1)
 
         if isRed(inst.TintColor) then
-            setProp(inst, "TintColor", white)
+            S.set(inst, "TintColor", white)
         end
 
         -- el juego cambia el tinte (tween) al lanzar el rayo: se corrige al vuelo
-        watch(inst, "TintColor", function()
-            if Running and Features.Sixer and isRed(inst.TintColor) then
+        S.watch(inst, "TintColor", function()
+            if S.Running and isRed(inst.TintColor) then
                 inst.TintColor = white
             end
         end)
@@ -337,124 +558,150 @@ local function sixerInstance(inst, class)
 
             checkRedGui(inst)
 
-            watch(inst, colorProp, function()
-                if Running and Features.Sixer then
+            S.watch(inst, colorProp, function()
+                if S.Running then
                     checkRedGui(inst)
                 end
             end)
 
-            watch(inst, tprop, function()
-                if Running and Features.Sixer
-                    and HiddenGui[inst] and inst[tprop] < 1 then
+            S.watch(inst, tprop, function()
+                if S.Running and S.Hidden[inst] and inst[tprop] < 1 then
                     inst[tprop] = 1
                 end
             end)
         end
+    elseif ancestorNamed(inst, "sixer") then
+        disableEffect(S, inst, class)
+        S.Count += 1
     end
 end
 --
 
+local function startSixer()
+    S.Running = true
+    S.Token += 1
+    S.Count = 0
+    S.cancelRestore()
+
+    local roots = {Workspace, Lighting}
+    local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+
+    S.Connections[#S.Connections + 1] = Workspace.DescendantAdded:Connect(sixerOnAdded)
+    S.Connections[#S.Connections + 1] = Lighting.DescendantAdded:Connect(sixerOnAdded)
+
+    if playerGui then
+        S.Connections[#S.Connections + 1] = playerGui.DescendantAdded:Connect(sixerOnAdded)
+        roots[#roots + 1] = playerGui
+    end
+
+    scanChunked(S, S.Token, roots, sixerOnAdded)
+end
+--
+
+local function stopSixer()
+    S.Running = false
+    S.Token += 1
+    S.disconnect()
+    table.clear(S.Hidden)
+    S.Count = 0
+    S.restore()
+end
+--
+
 --==================================================
--- APLICAR A UN OBJETO
+-- OPTIMIZACION GENERAL (modulo independiente)
 --==================================================
 
-local function applyInstance(inst)
+G.Queue = {}
+G.QueueHead = 1
+G.QueueTail = 0
+G.Saved = {}
+
+local function applyGeneral(inst)
     if not inst.Parent then
         return
     end
 
     local class = inst.ClassName
-    local general = Features.General
-
-    if Features.Hitbox ~= 0 and inst:IsA("BasePart") and isHitbox(inst) then
-        handleHitbox(inst)
-        return
-    end
-
-    if Features.Sixer then
-        sixerInstance(inst, class)
-    end
 
     if class == "ParticleEmitter" or EffectClasses[class] then
-        if general and OptSettings.Effects then
-            disableEffect(inst, class)
-        elseif Features.Sixer and ancestorNamed(inst, "sixer") then
-            disableEffect(inst, class)
+        if OptSettings.Effects then
+            disableEffect(G, inst, class)
+            G.Stats.Effects += 1
         end
     elseif class == "Decal" or class == "Texture" then
-        if general and OptSettings.Textures and inst.Transparency < 1
+        if OptSettings.Textures and inst.Transparency < 1
             and not inCharacter(inst) then
-            setProp(inst, "Transparency", 1)
-            Stats.Textures += 1
+            G.set(inst, "Transparency", 1)
+            G.Stats.Textures += 1
         end
     elseif PostClasses[class] then
-        if general and OptSettings.LightingFx then
-            setProp(inst, "Enabled", false)
+        if OptSettings.LightingFx then
+            G.set(inst, "Enabled", false)
         end
     elseif class == "Atmosphere" then
-        if general and OptSettings.LightingFx then
-            setProp(inst, "Density", 0)
-            setProp(inst, "Haze", 0)
+        if OptSettings.LightingFx then
+            G.set(inst, "Density", 0)
+            G.set(inst, "Haze", 0)
         end
     elseif LightClasses[class] then
-        if general and OptSettings.Lights then
-            setProp(inst, "Enabled", false)
-        elseif Features.Sixer and ancestorNamed(inst, "sixer") then
-            disableEffect(inst, class)
+        if OptSettings.Lights then
+            G.set(inst, "Enabled", false)
         end
-    elseif general and inst:IsA("BasePart") and class ~= "Terrain" then
+    elseif inst:IsA("BasePart") and class ~= "Terrain" then
         if (OptSettings.Materials or OptSettings.Shadows)
             and inst.Transparency < 1
             and not inCharacter(inst) then
+            -- las hitbox las maneja su propio modulo
+            if Features.Hitbox ~= 0 and isHitbox(inst) then
+                return
+            end
+
             if OptSettings.Materials then
                 if inst.Material ~= Enum.Material.SmoothPlastic
                     and not KeepMaterials[inst.Material] then
-                    setProp(inst, "Material", Enum.Material.SmoothPlastic)
+                    G.set(inst, "Material", Enum.Material.SmoothPlastic)
                 end
 
                 if inst.Reflectance > 0 then
-                    setProp(inst, "Reflectance", 0)
+                    G.set(inst, "Reflectance", 0)
                 end
             end
 
             if OptSettings.Shadows and inst.CastShadow then
-                setProp(inst, "CastShadow", false)
+                G.set(inst, "CastShadow", false)
             end
 
-            Stats.Parts += 1
+            G.Stats.Parts += 1
         end
     end
 end
 --
 
---==================================================
--- COLA DE TRABAJO (reparte la carga en varios frames)
---==================================================
-
 local function enqueue(inst)
-    QueueTail += 1
-    Queue[QueueTail] = inst
+    G.QueueTail += 1
+    G.Queue[G.QueueTail] = inst
 end
 --
 
 local function startWorker(token)
     task.spawn(function()
-        while Running and Token == token do
-            if QueueHead > QueueTail then
-                Queue = {}
-                QueueHead = 1
-                QueueTail = 0
+        while G.Running and G.Token == token do
+            if G.QueueHead > G.QueueTail then
+                G.Queue = {}
+                G.QueueHead = 1
+                G.QueueTail = 0
                 task.wait(0.25)
             else
                 local deadline = os.clock() + OptSettings.FrameBudget
 
-                while QueueHead <= QueueTail and os.clock() < deadline do
-                    local inst = Queue[QueueHead]
-                    Queue[QueueHead] = nil
-                    QueueHead += 1
+                while G.QueueHead <= G.QueueTail and os.clock() < deadline do
+                    local inst = G.Queue[G.QueueHead]
+                    G.Queue[G.QueueHead] = nil
+                    G.QueueHead += 1
 
                     if inst then
-                        pcall(applyInstance, inst)
+                        pcall(applyGeneral, inst)
                     end
                 end
 
@@ -465,10 +712,6 @@ local function startWorker(token)
 end
 --
 
---==================================================
--- AJUSTES GLOBALES
---==================================================
-
 local function saveSet(bucket, object, prop, value)
     pcall(function()
         bucket[prop] = object[prop]
@@ -478,26 +721,26 @@ end
 --
 
 local function applyGlobals()
-    SavedGlobal = {Lighting = {}, Terrain = {}}
+    G.Saved = {Lighting = {}, Terrain = {}}
 
     if OptSettings.Shadows then
-        saveSet(SavedGlobal.Lighting, Lighting, "GlobalShadows", false)
+        saveSet(G.Saved.Lighting, Lighting, "GlobalShadows", false)
     end
 
     if OptSettings.Terrain then
         local terrain = Workspace:FindFirstChildOfClass("Terrain")
 
         if terrain then
-            saveSet(SavedGlobal.Terrain, terrain, "Decoration", false)
-            saveSet(SavedGlobal.Terrain, terrain, "WaterWaveSize", 0)
-            saveSet(SavedGlobal.Terrain, terrain, "WaterWaveSpeed", 0)
-            saveSet(SavedGlobal.Terrain, terrain, "WaterReflectance", 0)
+            saveSet(G.Saved.Terrain, terrain, "Decoration", false)
+            saveSet(G.Saved.Terrain, terrain, "WaterWaveSize", 0)
+            saveSet(G.Saved.Terrain, terrain, "WaterWaveSpeed", 0)
+            saveSet(G.Saved.Terrain, terrain, "WaterReflectance", 0)
         end
     end
 
     if OptSettings.Quality then
         pcall(function()
-            SavedGlobal.Quality = settings().Rendering.QualityLevel
+            G.Saved.Quality = settings().Rendering.QualityLevel
             settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
         end)
     end
@@ -505,71 +748,40 @@ end
 --
 
 local function restoreGlobals()
-    for prop, value in pairs(SavedGlobal.Lighting or {}) do
+    for prop, value in pairs(G.Saved.Lighting or {}) do
         pcall(function() Lighting[prop] = value end)
     end
 
     local terrain = Workspace:FindFirstChildOfClass("Terrain")
 
     if terrain then
-        for prop, value in pairs(SavedGlobal.Terrain or {}) do
+        for prop, value in pairs(G.Saved.Terrain or {}) do
             pcall(function() terrain[prop] = value end)
         end
     end
 
-    if SavedGlobal.Quality then
+    if G.Saved.Quality then
         pcall(function()
-            settings().Rendering.QualityLevel = SavedGlobal.Quality
+            settings().Rendering.QualityLevel = G.Saved.Quality
         end)
     end
 
-    SavedGlobal = {}
+    G.Saved = {}
 end
 --
 
---==================================================
--- ARRANQUE / PARADA / RECONSTRUIR
---==================================================
+local function startGeneral()
+    G.Running = true
+    G.Token += 1
+    G.Stats = {Effects = 0, Textures = 0, Parts = 0}
+    G.Queue = {}
+    G.QueueHead = 1
+    G.QueueTail = 0
 
-local function anyActive()
-    return Features.General or Features.Hitbox ~= 0 or Features.Sixer
-end
---
+    applyGlobals()
 
-local function disconnectAll()
-    for _, connection in ipairs(Connections) do
-        connection:Disconnect()
-    end
-
-    Connections = {}
-
-    for inst, list in pairs(Watchers) do
-        for _, connection in pairs(list) do
-            connection:Disconnect()
-        end
-
-        Watchers[inst] = nil
-    end
-end
---
-
-local function startAll()
-    Running = true
-    Token += 1
-
-    Stats = {Effects = 0, Textures = 0, Parts = 0, Hitbox = 0}
-    Queue = {}
-    QueueHead = 1
-    QueueTail = 0
-
-    if Features.General then
-        applyGlobals()
-    end
-
-    local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-
-    Connections[#Connections + 1] = Workspace.DescendantAdded:Connect(enqueue)
-    Connections[#Connections + 1] = Lighting.DescendantAdded:Connect(enqueue)
+    G.Connections[#G.Connections + 1] = Workspace.DescendantAdded:Connect(enqueue)
+    G.Connections[#G.Connections + 1] = Lighting.DescendantAdded:Connect(enqueue)
 
     for _, inst in ipairs(Lighting:GetDescendants()) do
         enqueue(inst)
@@ -579,79 +791,35 @@ local function startAll()
         enqueue(inst)
     end
 
-    if Features.Sixer and playerGui then
-        Connections[#Connections + 1] = playerGui.DescendantAdded:Connect(enqueue)
-
-        for _, inst in ipairs(playerGui:GetDescendants()) do
-            enqueue(inst)
-        end
-    end
-
-    startWorker(Token)
+    startWorker(G.Token)
 end
 --
 
--- para todo, restaura lo original (en trozos, sin tirones) y arranca
--- de nuevo solo lo que sigue activo
-local function rebuild()
-    RebuildId += 1
-    local id = RebuildId
+-- reconstruye SOLO la optimizacion general (hitbox y Sixer no se enteran)
+local function rebuildGeneral()
+    G.Running = false
+    G.Token += 1
 
-    Running = false
-    Token += 1
-
-    disconnectAll()
+    G.disconnect()
     restoreGlobals()
-    clearHitboxBoxes()
-    table.clear(HiddenGui)
 
-    local list = {}
-
-    for inst in pairs(Originals) do
-        list[#list + 1] = inst
-    end
-
-    task.spawn(function()
-        local deadline = os.clock() + OptSettings.FrameBudget
-
-        for _, inst in ipairs(list) do
-            if RebuildId ~= id then
-                return
-            end
-
-            local saved = Originals[inst]
-
-            if saved then
-                for prop, value in pairs(saved) do
-                    pcall(function() inst[prop] = value end)
-                end
-
-                Originals[inst] = nil
-            end
-
-            if os.clock() > deadline then
-                RunService.Heartbeat:Wait()
-                deadline = os.clock() + OptSettings.FrameBudget
-            end
-        end
-
-        if RebuildId == id and anyActive() then
-            startAll()
+    G.restore(function()
+        if Features.General then
+            startGeneral()
         end
     end)
 end
 --
 
--- espera un momento por si se tocan varios botones seguidos
 local PendingId = 0
 
-local function requestRebuild()
+local function requestRebuildGeneral()
     PendingId += 1
     local id = PendingId
 
     task.delay(0.2, function()
         if id == PendingId then
-            rebuild()
+            rebuildGeneral()
         end
     end)
 end
@@ -726,8 +894,12 @@ local function setDebug(value)
 
     DebugCount = 0
 
+    local roots = {Workspace, Lighting}
     local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-    local roots = {Workspace, Lighting, playerGui}
+
+    if playerGui then
+        roots[#roots + 1] = playerGui
+    end
 
     for _, root in ipairs(roots) do
         DebugConns[#DebugConns + 1] = root.DescendantAdded:Connect(debugInspect)
@@ -791,7 +963,7 @@ MainBox:AddToggle("OptMaster", {
 
     Callback = function(Value)
         Features.General = Value
-        requestRebuild()
+        requestRebuildGeneral()
         NotifyFn(Value and "Optimizacion activada" or "Optimizacion desactivada")
     end,
 })
@@ -806,7 +978,7 @@ local function category(idx, text, tooltip, key, default)
             OptSettings[key] = Value
 
             if Features.General then
-                requestRebuild()
+                requestRebuildGeneral()
             end
         end,
     })
@@ -825,17 +997,12 @@ category("OptLights", "Apagar luces del mapa",
 category("OptTerrain", "Terreno y agua simples", nil, "Terrain", true)
 category("OptQuality", "Calidad grafica minima", nil, "Quality", true)
 
--- hitbox: v1 y v2 son excluyentes
+-- hitbox: v1 y v2 son excluyentes entre si, pero NO dependen de la optimizacion general
 local suppress = false
-
-local function setHitboxMode(mode)
-    Features.Hitbox = mode
-    requestRebuild()
-end
 
 HitboxBox:AddToggle("OptHitboxV1", {
     Text = "Optimizar hitbox v1",
-    Tooltip = "La hitbox se ve de baja calidad: plana, sin brillo ni sombra.",
+    Tooltip = "La hitbox se ve de baja calidad: plana, sin brillo ni sombra. Funciona sola.",
     Default = false,
 
     Callback = function(Value)
@@ -856,7 +1023,7 @@ HitboxBox:AddToggle("OptHitboxV1", {
 
 local V2Toggle = HitboxBox:AddToggle("OptHitboxV2", {
     Text = "Optimizar hitbox v2",
-    Tooltip = "La hitbox queda transparente y solo se ven las lineas rojas.",
+    Tooltip = "La hitbox queda transparente y solo se ven las lineas. Funciona sola.",
     Default = false,
 
     Callback = function(Value)
@@ -883,7 +1050,7 @@ pcall(function()
         Callback = function(Value)
             OptSettings.HitboxColor = Value
 
-            for _, box in pairs(HitboxBoxes) do
+            for _, box in pairs(H.Boxes) do
                 box.Color3 = Value
             end
         end,
@@ -900,7 +1067,7 @@ HitboxBox:AddSlider("OptHitboxThickness", {
     Callback = function(Value)
         OptSettings.HitboxThickness = Value
 
-        for _, box in pairs(HitboxBoxes) do
+        for _, box in pairs(H.Boxes) do
             box.LineThickness = Value
         end
     end,
@@ -908,12 +1075,17 @@ HitboxBox:AddSlider("OptHitboxThickness", {
 
 KillerBox:AddToggle("OptSixer", {
     Text = "Quitar efecto rojo de Sixer",
-    Tooltip = "Quita el tinte rojo de pantalla y los efectos del rayo de Sixer.",
+    Tooltip = "Quita el tinte rojo de pantalla y los efectos del rayo de Sixer. Funciona solo.",
     Default = false,
 
     Callback = function(Value)
         Features.Sixer = Value
-        requestRebuild()
+
+        if Value then
+            startSixer()
+        else
+            stopSixer()
+        end
     end,
 })
 
@@ -944,13 +1116,14 @@ local FpsConnection = RunService.Heartbeat:Connect(function(dt)
 
         pcall(function()
             StatusLabel:SetText(string.format(
-                "FPS: %d\nEfectos: %d | Texturas: %d\nPartes: %d | Hitbox: %d\nCola: %d",
+                "FPS: %d\nEfectos: %d | Texturas: %d | Partes: %d\nHitbox: %d | Sixer: %d\nCola: %d",
                 fps,
-                Stats.Effects,
-                Stats.Textures,
-                Stats.Parts,
-                Stats.Hitbox,
-                math.max(QueueTail - QueueHead + 1, 0)
+                G.Stats.Effects,
+                G.Stats.Textures,
+                G.Stats.Parts,
+                H.Count,
+                S.Count,
+                math.max(G.QueueTail - G.QueueHead + 1, 0)
             ))
         end)
     end
@@ -960,8 +1133,11 @@ local function destroy()
     Features.General = false
     Features.Hitbox = 0
     Features.Sixer = false
+
     setDebug(false)
-    rebuild()
+    stopHitbox()
+    stopSixer()
+    rebuildGeneral()
     FpsConnection:Disconnect()
     pcall(function() Library:Unload() end)
 end
@@ -970,7 +1146,6 @@ if getgenv then
     getgenv().NightfallOpt = {
         Features = Features,
         Settings = OptSettings,
-        Rebuild = requestRebuild,
         Destroy = destroy,
     }
 end
