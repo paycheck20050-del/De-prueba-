@@ -205,6 +205,9 @@ local NotifyFn = function() end
 --==================================================
 
 -- personajes: no se les tocan texturas ni materiales
+-- (el resultado por modelo se guarda para no repetir la busqueda en cada parte)
+local CharCache = setmetatable({}, {__mode = "k"})
+
 local function inCharacter(inst)
     local folder = Workspace:FindFirstChild("Players")
 
@@ -214,12 +217,23 @@ local function inCharacter(inst)
 
     local model = inst:FindFirstAncestorOfClass("Model")
 
-    if model and (Players:GetPlayerFromCharacter(model)
-        or model:FindFirstChildOfClass("Humanoid")) then
-        return true
+    if not model then
+        return false
     end
 
-    return false
+    local cached = CharCache[model]
+
+    if cached == nil then
+        cached = (Players:GetPlayerFromCharacter(model)
+            or model:FindFirstChildOfClass("Humanoid")) ~= nil
+
+        -- solo se guarda el "si": un modelo sin Humanoid todavia puede recibirlo
+        if cached then
+            CharCache[model] = true
+        end
+    end
+
+    return cached == true
 end
 --
 
@@ -826,6 +840,244 @@ end
 --
 
 --==================================================
+-- OPTIMIZACION V2 (modulo independiente): todo en gris
+-- piso = gris oscuro | paredes y objetos = gris azulado
+--==================================================
+
+local V2 = newModule()
+V2.Tracked = setmetatable({}, {__mode = "k"})  -- parte -> "Floor" / "Wall"
+V2.Held = {}          -- referencias fuertes (SurfaceAppearance fuera del mapa)
+V2.Count = 0
+V2.RecolorId = 0
+V2.TerrainSaved = {}
+V2.Queue = {}
+V2.QueueHead = 1
+V2.QueueTail = 0
+
+local V2Colors = {
+    Floor = Color3.fromRGB(52, 55, 61),
+    Wall = Color3.fromRGB(98, 112, 130),
+}
+
+-- piso = parte plana (su lado mas delgado apunta arriba/abajo) y de tamano real
+local function v2Kind(part)
+    local size = part.Size
+    local cf = part.CFrame
+    local axis
+
+    if size.X <= size.Y and size.X <= size.Z then
+        axis = cf.RightVector
+    elseif size.Y <= size.Z then
+        axis = cf.UpVector
+    else
+        axis = cf.LookVector
+    end
+
+    local biggest = math.max(size.X, size.Y, size.Z)
+
+    if math.abs(axis.Y) > 0.7 and biggest >= 6 then
+        return "Floor"
+    end
+
+    return "Wall"
+end
+--
+
+local function applyV2(inst)
+    if not inst.Parent then
+        return
+    end
+
+    local class = inst.ClassName
+
+    if class == "Decal" or class == "Texture" then
+        if inst.Transparency < 1 and not inCharacter(inst) then
+            V2.set(inst, "Transparency", 1)
+        end
+    elseif class == "SurfaceAppearance" then
+        -- si no se quita, el color de la parte no se vería
+        if not inCharacter(inst) then
+            V2.Held[inst] = true
+            V2.set(inst, "Parent", nil)
+        end
+    elseif inst:IsA("BasePart") and class ~= "Terrain" then
+        -- invisibles, hitbox (se quedan rojas) y personajes no se tocan
+        if inst.Transparency >= 1 or isHitbox(inst) or inCharacter(inst) then
+            return
+        end
+
+        local kind = v2Kind(inst)
+
+        V2.Tracked[inst] = kind
+        V2.set(inst, "Color", V2Colors[kind])
+
+        if not KeepMaterials[inst.Material] then
+            V2.set(inst, "Material", Enum.Material.SmoothPlastic)
+        end
+
+        if inst.Reflectance > 0 then
+            V2.set(inst, "Reflectance", 0)
+        end
+
+        if class == "MeshPart" and inst.TextureID ~= "" then
+            V2.set(inst, "TextureID", "")
+        end
+
+        V2.Count += 1
+    end
+end
+--
+
+local function colorTerrain(color)
+    local terrain = Workspace:FindFirstChildOfClass("Terrain")
+
+    if not terrain then
+        return
+    end
+
+    for _, material in ipairs(Enum.Material:GetEnumItems()) do
+        pcall(function()
+            if V2.TerrainSaved[material] == nil then
+                V2.TerrainSaved[material] = terrain:GetMaterialColor(material)
+            end
+
+            terrain:SetMaterialColor(material, color)
+        end)
+    end
+end
+--
+
+local function restoreTerrain()
+    local terrain = Workspace:FindFirstChildOfClass("Terrain")
+
+    if terrain then
+        for material, color in pairs(V2.TerrainSaved) do
+            pcall(function() terrain:SetMaterialColor(material, color) end)
+        end
+    end
+
+    V2.TerrainSaved = {}
+end
+--
+
+-- cola con presupuesto por frame (no congela el juego al activar)
+local function runQueue(module, handler, roots)
+    module.Queue = {}
+    module.QueueHead = 1
+    module.QueueTail = 0
+
+    local function enqueue(inst)
+        module.QueueTail += 1
+        module.Queue[module.QueueTail] = inst
+    end
+
+    for _, root in ipairs(roots) do
+        module.Connections[#module.Connections + 1] =
+            root.DescendantAdded:Connect(enqueue)
+    end
+
+    for _, root in ipairs(roots) do
+        for _, inst in ipairs(root:GetDescendants()) do
+            enqueue(inst)
+        end
+    end
+
+    local token = module.Token
+
+    task.spawn(function()
+        while module.Running and module.Token == token do
+            if module.QueueHead > module.QueueTail then
+                module.Queue = {}
+                module.QueueHead = 1
+                module.QueueTail = 0
+                task.wait(0.25)
+            else
+                local deadline = os.clock() + OptSettings.FrameBudget
+
+                while module.QueueHead <= module.QueueTail
+                    and os.clock() < deadline do
+                    local inst = module.Queue[module.QueueHead]
+                    module.Queue[module.QueueHead] = nil
+                    module.QueueHead += 1
+
+                    if inst then
+                        pcall(handler, inst)
+                    end
+                end
+
+                RunService.Heartbeat:Wait()
+            end
+        end
+    end)
+end
+--
+
+local function startV2()
+    V2.Running = true
+    V2.Token += 1
+    V2.Count = 0
+    V2.cancelRestore()
+
+    colorTerrain(V2Colors.Floor)
+    runQueue(V2, applyV2, {Workspace})
+end
+--
+
+local function stopV2()
+    V2.Running = false
+    V2.Token += 1
+    V2.RecolorId += 1
+    V2.disconnect()
+    restoreTerrain()
+    table.clear(V2.Tracked)
+    V2.Count = 0
+
+    V2.restore(function()
+        V2.Held = {}
+    end)
+end
+--
+
+-- cambia el color en vivo (selector de color), en trozos
+local function recolorV2()
+    if not V2.Running then
+        return
+    end
+
+    colorTerrain(V2Colors.Floor)
+
+    V2.RecolorId += 1
+    local id = V2.RecolorId
+    local list = {}
+
+    for part in pairs(V2.Tracked) do
+        list[#list + 1] = part
+    end
+
+    task.spawn(function()
+        local deadline = os.clock() + OptSettings.FrameBudget
+
+        for _, part in ipairs(list) do
+            if V2.RecolorId ~= id or not V2.Running then
+                return
+            end
+
+            local kind = V2.Tracked[part]
+
+            if kind and part.Parent then
+                pcall(function() part.Color = V2Colors[kind] end)
+            end
+
+            if os.clock() > deadline then
+                RunService.Heartbeat:Wait()
+                deadline = os.clock() + OptSettings.FrameBudget
+            end
+        end
+    end)
+end
+--
+
+--==================================================
 -- DEBUG (para descubrir los nombres reales del efecto de Sixer)
 --==================================================
 
@@ -951,7 +1203,32 @@ local Window = Library:CreateWindow({
 })
 
 local Tab = Window:AddTab("Optimizacion", "gauge")
-local MainBox = Tab:AddLeftGroupbox("Optimizacion", "zap")
+-- groupbox plegable: se deja cerrado al iniciar (mismo metodo que usas en Survivors)
+local function createFoldBox(name, icon)
+    local box = Tab:AddLeftGroupbox(name, icon)
+
+    return box, function()
+        for _, method in ipairs({"SetCollapsed", "Collapse", "Fold", "Close"}) do
+            if type(box[method]) == "function" then
+                local ok = pcall(function()
+                    if method == "SetCollapsed" then
+                        box[method](box, true)
+                    else
+                        box[method](box)
+                    end
+                end)
+
+                if ok then
+                    return
+                end
+            end
+        end
+    end
+end
+--
+
+local MainBox, finishMain = createFoldBox("Optimizacion", "zap")
+local V2Box, finishV2 = createFoldBox("Optimizacion v2", "palette")
 local HitboxBox = Tab:AddRightGroupbox("Hitbox", "box")
 local KillerBox = Tab:AddRightGroupbox("Killers", "skull")
 local InfoBox = Tab:AddRightGroupbox("Estado", "activity")
@@ -996,6 +1273,53 @@ category("OptLights", "Apagar luces del mapa",
     "Ahorra FPS pero oscurece el mapa.", "Lights", false)
 category("OptTerrain", "Terreno y agua simples", nil, "Terrain", true)
 category("OptQuality", "Calidad grafica minima", nil, "Quality", true)
+
+finishMain()
+
+-- optimizacion v2: todo en gris (independiente de la general)
+V2Box:AddToggle("OptV2", {
+    Text = "Activar optimizacion v2",
+    Tooltip = "Piso gris oscuro, paredes y objetos gris azulado. Quita texturas y materiales. Funciona sola.",
+    Default = false,
+
+    Callback = function(Value)
+        if Value then
+            startV2()
+        else
+            stopV2()
+        end
+
+        NotifyFn(Value and "Optimizacion v2 activada" or "Optimizacion v2 desactivada")
+    end,
+})
+
+pcall(function()
+    V2Box:AddLabel("Color del piso"):AddColorPicker("OptV2Floor", {
+        Default = V2Colors.Floor,
+        Title = "Color del piso",
+
+        Callback = function(Value)
+            V2Colors.Floor = Value
+            recolorV2()
+        end,
+    })
+end)
+
+pcall(function()
+    V2Box:AddLabel("Color de paredes y objetos"):AddColorPicker("OptV2Wall", {
+        Default = V2Colors.Wall,
+        Title = "Color de paredes y objetos",
+
+        Callback = function(Value)
+            V2Colors.Wall = Value
+            recolorV2()
+        end,
+    })
+end)
+
+V2Box:AddLabel("No cambia jugadores ni hitbox.", true)
+
+finishV2()
 
 -- hitbox: v1 y v2 son excluyentes entre si, pero NO dependen de la optimizacion general
 local suppress = false
@@ -1116,14 +1440,16 @@ local FpsConnection = RunService.Heartbeat:Connect(function(dt)
 
         pcall(function()
             StatusLabel:SetText(string.format(
-                "FPS: %d\nEfectos: %d | Texturas: %d | Partes: %d\nHitbox: %d | Sixer: %d\nCola: %d",
+                "FPS: %d\nEfectos: %d | Texturas: %d | Partes: %d\nHitbox: %d | Sixer: %d | V2: %d\nCola: %d",
                 fps,
                 G.Stats.Effects,
                 G.Stats.Textures,
                 G.Stats.Parts,
                 H.Count,
                 S.Count,
+                V2.Count,
                 math.max(G.QueueTail - G.QueueHead + 1, 0)
+                    + math.max(V2.QueueTail - V2.QueueHead + 1, 0)
             ))
         end)
     end
@@ -1137,6 +1463,7 @@ local function destroy()
     setDebug(false)
     stopHitbox()
     stopSixer()
+    stopV2()
     rebuildGeneral()
     FpsConnection:Disconnect()
     pcall(function() Library:Unload() end)
